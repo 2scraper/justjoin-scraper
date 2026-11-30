@@ -4684,6 +4684,100 @@ def check_audit_a_dead_proxy_is_named_in_the_outcome():
               and "outcome.proxy_failed = exit_failed" in source)
 
 
+class _GonePage:
+    """A page whose browser dies `alive_navs` navigations in.
+
+    Navigation N succeeds, `reads` page calls after it still answer, and
+    every call after those raises what the driver raises once the browser is
+    gone, as a killed Chromium or a closed Scraping Browser session does.
+    Until then the page serves `payload`.
+    """
+
+    def __init__(self, exc, payload, alive_navs, reads=0):
+        self.exc, self.payload, self.alive_navs = exc, payload, alive_navs
+        self.navs, self.url, self.reads = 0, "", reads
+
+    def goto(self, url, *a, **k):
+        if self.navs >= self.alive_navs:
+            raise self.exc
+        self.navs += 1
+        self.url = url
+        return None
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+
+        def call(*a, **k):
+            if self.navs >= self.alive_navs:
+                if self.reads <= 0:
+                    raise self.exc
+                self.reads -= 1
+            return [] if name.startswith("query") else self.payload
+        return call
+
+
+def check_every_engine_parses_a_served_page_through_its_real_fetch():
+    """The per-page fetch itself, not a stub of it.
+
+    The queue checks above replace `_fetch_one_page`, so nothing ran the
+    real one in the Selenium and pyppeteer engines, and both raised
+    UnboundLocalError on EVERY page they loaded: the markup re-read was
+    handed `body`, a name only the Playwright engine defines (the other two
+    call it `html`). A run through either engine was exit 1 before page 1
+    was parsed. Driven here with the browser replaced by one that serves a
+    real offers response.
+    """
+    import contextlib
+    api_url = pp.api_url(items=7)
+
+    class Driver:
+        page_source = LISTING_JSON
+        current_url = api_url
+
+        def get(self, url):
+            pass
+
+        def execute_script(self, *a, **k):
+            return LISTING_JSON
+
+        def find_elements(self, *a, **k):
+            return []
+
+    ran = 0
+    for module in ENGINES:
+        engine = _import_engine(module)
+        if engine is None:
+            continue
+        ran += 1
+        session = _types.SimpleNamespace(
+            page=_GonePage(None, LISTING_JSON, 10 ** 6), driver=Driver(),
+            bridge=_types.SimpleNamespace(run=lambda x, *a, **k: x),
+            browser=None, pool=None)
+        saved_argv, saved_captcha = sys.argv[:], engine.handle_captcha_if_present
+        sys.argv = [module + ".py", "--per-page", "7", "--retry-delay", "0"]
+        engine.handle_captcha_if_present = lambda *a, **k: False
+        try:
+            args = engine.parse_args()
+            with contextlib.redirect_stdout(io.StringIO()):
+                outcome = engine._fetch_one_page(session, args, None, 1,
+                                                 api_url)
+            raised = None
+        except Exception as e:  # noqa: BLE001 — whether it raises is the point
+            outcome, raised = None, "%s: %s" % (type(e).__name__, e)
+        finally:
+            sys.argv = saved_argv
+            engine.handle_captcha_if_present = saved_captcha
+        check("%s: a served offers page goes through the real fetch"
+              % module, raised is None, raised or "")
+        if outcome is not None:
+            equal("%s: ...and parses to its rows" % module,
+                  (outcome.ok, len(outcome.products)),
+                  (True, len(_listing().rows)))
+    if ran == 0:
+        skip("real per-page fetch", "no engine library installed here")
+
+
 def check_audit_a_paid_recaptcha_token_is_not_discarded_by_a_reload():
     import captcha_solver as cs
     check("the injector reports how many callbacks it called",
