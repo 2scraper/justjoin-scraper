@@ -388,6 +388,8 @@ def _fetch_body(session, args, url: str) -> str:
         try:
             categories = _fetch_text(session, categories_api_url())
         except (PWError, PWTimeout) as exc:
+            if page_flow.browser_gone(exc):
+                raise
             logger.warning("The category counts did not load (%s); the run "
                            "will be partial rather than silently missing "
                            "them.", _mask_credentials(str(exc))[:120])
@@ -666,7 +668,9 @@ def _markup_view(session, url: str, state: str, body: str):
         return state, body
     try:
         markup = session.page.content() or ""
-    except (PWError, PWTimeout):
+    except (PWError, PWTimeout) as exc:
+        if page_flow.browser_gone(exc):
+            raise
         return state, body
     if not markup:
         return state, body
@@ -712,6 +716,8 @@ def _snapshot(page, url: str) -> Optional[str]:
         try:
             return page.evaluate("() => document.body.innerText") or ""
         except (PWError, PWTimeout) as e:
+            if page_flow.browser_gone(e):
+                raise  # not an unreadable page: there is no page any more
             logger.warning("Could not read the endpoint response: %s", e)
             return None
     return _content_when_settled(page)
@@ -957,6 +963,32 @@ def _solve_budget(args, spent: int):
 
 
 def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome:
+    """Fetch and parse one page; a browser that closes under it is a failed load.
+
+    Playwright raises TargetClosedError from whichever page call comes next
+    once the browser is gone (a Scraping Browser session closed by the
+    remote side, a local Chromium that crashed), and over CDP nothing else
+    says so. It used to escape as a crash: exit 1, and the rows of every page
+    before it thrown away. As a failed load it takes the run's ordinary
+    transport path instead: exit 6 with those rows written, or exit 5 when
+    there are none yet.
+    """
+    try:
+        return _fetch_and_parse(session, args, pool, page_num, url)
+    except Exception as e:  # noqa: BLE001 — only a dead browser is caught
+        if not page_flow.browser_gone(e):
+            raise
+        logger.error("The browser closed while fetching page %d (%s: %s). "
+                     "Ending here: the rows gathered so far are kept and "
+                     "this page is reported as failed.", page_num,
+                     type(e).__name__,
+                     _mask_credentials(str(e)).splitlines()[0][:200]
+                     if str(e) else "")
+        return PageOutcome(page_num=page_num, url=url, load_failed=True,
+                           state="browser_closed")
+
+
+def _fetch_and_parse(session, args, pool, page_num: int, url: str) -> PageOutcome:
     """Fetch and parse one page. Retries, rotations and debug dumps live here.
 
     Returns a PageOutcome and never raises for an EXPECTED failure — a
@@ -1015,6 +1047,8 @@ def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome
                 load_failed = False
                 break
             except (PWTimeout, PWError) as e:
+                if page_flow.browser_gone(e):
+                    raise  # another attempt cannot help; see _fetch_one_page
                 # A dead or misconfigured proxy raises PWError
                 # (net::ERR_PROXY_CONNECTION_FAILED), not PWTimeout —
                 # catching only the latter lets it escape as a traceback,
@@ -1495,6 +1529,8 @@ def _fetch_pages_concurrently(args, pool, specs, concurrency: int):
                                                   page_num, url)
                         with results_lock:
                             results.append(outcome)
+                        if outcome.state == "browser_closed":
+                            break  # its queue is left for the report as unattempted
                         if outcome.ok and page_flow.queue_decision(
                                 outcome.state, len(outcome.products),
                                 independent):
@@ -1685,6 +1721,7 @@ def scrape(args) -> int:
                                                      independent)
             if not first.ok:
                 stop_reason = (("proxy_unreachable" if first.proxy_failed
+                                       else "browser_closed" if first.state == "browser_closed"
                                        else "page_load_timeout") if first.load_failed
                                else f"blocked_{first.blocked_by}")
                 blocked = first.blocked_by is not None
@@ -1738,6 +1775,7 @@ def scrape(args) -> int:
                     if failed:
                         worst = min(failed, key=lambda o: o.page_num)
                         stop_reason = (("proxy_unreachable" if worst.proxy_failed
+                                       else "browser_closed" if worst.state == "browser_closed"
                                        else "page_load_timeout") if worst.load_failed
                                        else f"blocked_{worst.blocked_by}")
                         blocked = any(o.blocked_by for o in rest)
@@ -1769,6 +1807,7 @@ def scrape(args) -> int:
                         outcomes.append(outcome)
                         if not outcome.ok:
                             stop_reason = (("proxy_unreachable" if outcome.proxy_failed
+                                       else "browser_closed" if outcome.state == "browser_closed"
                                        else "page_load_timeout") if outcome.load_failed
                                            else f"blocked_{outcome.blocked_by}")
                             blocked = outcome.blocked_by is not None

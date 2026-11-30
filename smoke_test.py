@@ -4717,6 +4717,162 @@ class _GonePage:
         return call
 
 
+# What each driver raises for a dead browser, measured 2026-11-27 by killing
+# a local Chromium under it. Playwright's class subclasses its Error, which
+# is what the engine catches around a navigation and an endpoint read.
+_BROWSER_GONE = {
+    "playwright_scraper": lambda engine: type(
+        "TargetClosedError", (engine.PWError,), {})(
+        "Page.evaluate: Target page, context or browser has been closed"),
+    "puppeteer_scraper": lambda engine: type(
+        "NetworkError", (Exception,), {})(
+        "Protocol Error (Runtime.callFunctionOn): Session closed. Most "
+        "likely the page has been closed."),
+}
+
+
+def _run_until_the_browser_dies(engine, module, alive_navs):
+    """The engine's real scrape() over two pages, the browser dying after
+    `alive_navs` navigations. Returns (exit code or what was raised, rows
+    written, sidecar or None)."""
+    import contextlib
+    import shutil
+    page = _GonePage(_BROWSER_GONE[module](engine), LISTING_JSON, alive_navs)
+
+    class Session:
+        def __init__(self, *a, **k):
+            self.page, self.pool, self.browser = page, None, None
+            self.bridge = _types.SimpleNamespace(run=lambda x, *a, **k: x,
+                                                 close=lambda: None)
+
+        def open(self):
+            return self
+
+        def relaunch(self):
+            pass
+
+        def close(self):
+            pass
+
+    class Ctx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *a):
+            return False
+
+    patches = {"_fetch_text": lambda *a, **k: "",
+               "_fetch_page_source": lambda *a, **k: "",
+               "handle_captcha_if_present": lambda *a, **k: False}
+    for name in ("_BrowserSession", "_Session"):
+        if hasattr(engine, name):
+            patches[name] = Session
+    if hasattr(engine, "_AsyncBridge"):
+        patches["_AsyncBridge"] = lambda: Session().bridge
+    if hasattr(engine, "sync_playwright"):
+        patches["sync_playwright"] = lambda: Ctx()
+    saved = {k: getattr(engine, k) for k in patches}
+    saved_argv = sys.argv[:]
+    tmp = tempfile.mkdtemp(prefix="jj_gone_")
+    import logging as _logging
+    _logging.disable(_logging.CRITICAL)
+    try:
+        for key, value in patches.items():
+            setattr(engine, key, value)
+        out = os.path.join(tmp, "run")
+        sys.argv = [module + ".py", "--pages", "2", "--per-page", "7",
+                    "--retry-delay", "0", "--delay", "0", "--out", out,
+                    "--format", "json"]
+        args = engine.parse_args()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = engine.scrape(args)
+        except Exception as e:  # noqa: BLE001 — whether it raises is the point
+            code = "raised %s: %s" % (type(e).__name__, e)
+        rows = meta = None
+        if os.path.exists(out + ".json"):
+            rows = len(json.load(open(out + ".json", encoding="utf-8")))
+        if os.path.exists(out + ".meta.json"):
+            meta = json.load(open(out + ".meta.json", encoding="utf-8"))
+        return code, rows, meta
+    finally:
+        _logging.disable(_logging.NOTSET)
+        sys.argv = saved_argv
+        for key, value in saved.items():
+            setattr(engine, key, value)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_a_browser_that_closes_mid_run_keeps_the_rows():
+    """A dead browser is a transport failure, not a crash.
+
+    Killing Chromium 1.5 s after a navigation (2026-11-27) ended the
+    Playwright run with TargetClosedError and the pyppeteer run with
+    NetworkError, both as exit 1 with nothing written, whatever earlier
+    pages had gathered. The run now ends 6 with page 1's rows written and
+    page 2 reported failed, or 5 when the browser dies on page 1.
+    """
+    import contextlib
+    import logging as _logging
+    for module in sorted(_BROWSER_GONE):
+        engine = _import_engine(module)
+        if engine is None:
+            continue
+        # The live shape: the endpoint answers with something that is not
+        # the payload yet, and the browser dies during the wait for it.
+        session = _types.SimpleNamespace(
+            page=_GonePage(_BROWSER_GONE[module](engine), "loading", 1,
+                           reads=1),
+            bridge=_types.SimpleNamespace(run=lambda x, *a, **k: x),
+            browser=None, pool=None)
+        saved_argv = sys.argv[:]
+        sys.argv = [module + ".py", "--retry-delay", "0"]
+        _logging.disable(_logging.CRITICAL)
+        try:
+            args = engine.parse_args()
+            with contextlib.redirect_stdout(io.StringIO()):
+                outcome = engine._fetch_one_page(session, args, None, 1,
+                                                 pp.api_url(items=7))
+            raised = None
+        except Exception as e:  # noqa: BLE001 — whether it raises is the point
+            outcome, raised = None, "%s: %s" % (type(e).__name__, e)
+        finally:
+            sys.argv = saved_argv
+            _logging.disable(_logging.NOTSET)
+        check("%s: the browser closing during the readiness wait is a "
+              "failed load, not a crash" % module,
+              raised is None and outcome.load_failed
+              and outcome.blocked_by is None
+              and outcome.state == "browser_closed",
+              raised or str(vars(outcome)))
+        code, rows, meta = _run_until_the_browser_dies(engine, module, 2)
+        equal("%s: the browser closing on page 2 exits 6" % module, code, 6)
+        equal("%s: ...with page 1's rows written" % module, rows,
+              len(_listing().rows))
+        check("%s: ...and page 2 reported failed, stop_reason "
+              "browser_closed" % module,
+              bool(meta) and meta.get("pages_failed") == [2]
+              and meta.get("stop_reason") == "browser_closed",
+              str(meta and {k: meta.get(k) for k in ("pages_failed",
+                                                     "stop_reason", "status")}))
+        code, rows, meta = _run_until_the_browser_dies(engine, module, 1)
+        equal("%s: the browser closing on page 1 exits 5" % module, code, 5)
+        check("%s: ...and writes nothing" % module,
+              rows is None and meta is None, str((rows, meta)))
+    for text, gone in (
+            ("Page.content: Target page, context or browser has been closed",
+             True),
+            ("Protocol Error (Runtime.callFunctionOn): Session closed. Most "
+             "likely the page has been closed.", True),
+            ("Message: invalid session id", True),
+            ("Page.content: Unable to retrieve content because the page is "
+             "navigating and changing the content.", False),
+            ("Execution context was destroyed, most likely because of a "
+             "navigation", False)):
+        equal("browser_gone(%r)" % text[:40],
+              page_flow.browser_gone(RuntimeError(text)), gone)
+
+
 def check_every_engine_parses_a_served_page_through_its_real_fetch():
     """The per-page fetch itself, not a stub of it.
 

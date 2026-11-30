@@ -11,8 +11,14 @@ burying it.
 
 ## [Unreleased]
 
+> **Behaviour change:** a browser that closes mid-run (a Scraping Browser
+> session ended by the remote side, a local Chromium that crashed) now ends
+> the run as exit 6 with the rows already gathered written, or exit 5 before
+> any row, instead of a traceback and exit 1 with nothing written.
+
 ### Fixed
 
+- **A browser that closes mid-run no longer crashes the run or throws away its rows** (Playwright and pyppeteer). With a local Chromium killed 1.5 s after a navigation, Playwright's `TargetClosedError` and pyppeteer's `NetworkError` ("Session closed") escaped from the readiness wait as a traceback. The page now ends as a failed load with `stop_reason: browser_closed`, and the run takes its ordinary partial path. Reads that used to swallow the error (the endpoint text, the markup re-read, the `--mode facets` category counts) pass it on instead of reporting an unreadable page. A page that is only navigating is still retried as before.
 - **Selenium and pyppeteer raised `UnboundLocalError` on every page they loaded.** The markup re-read for the endpoint route (the challenge entry below) was handed `body`, a name only the Playwright engine defines; the other two call it `html`. Every run through either engine ended as a traceback and exit 1 before page 1 was parsed. Introduced after v0.1.4, which is not affected.
 - `--url` with a listing address from the site: `experience-level=` and `employment-type=` now become endpoint filters, and any other query parameter (for example `remote=yes`) is refused with exit 2 naming it, instead of being dropped while the run looked filtered.
 - The Docker image installs `libatomic1`, which Playwright's bundled node driver needs; the build failed without it (arm64, and amd64 with Playwright 1.65).

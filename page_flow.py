@@ -531,6 +531,30 @@ _PROXY_ERROR_MARKERS = (
 )
 
 
+# What each driver raises once the browser behind it is gone. Measured
+# 2026-11-27 by killing a local Chromium under each driver: Playwright over
+# CDP still reported is_closed() False and is_connected() True afterwards,
+# so the exception is the only reliable sign. A page that is merely
+# navigating raises something else ("page is navigating", "Execution context
+# was destroyed") and stays an ordinary retry.
+_BROWSER_GONE_TYPES = ("TargetClosedError", "InvalidSessionIdException")
+_BROWSER_GONE_RE = re.compile(
+    r"Target page, context or browser has been closed"        # Playwright
+    r"|Session closed\. Most likely the page has been closed"  # pyppeteer
+    r"|invalid session id")                                    # Selenium
+
+
+def browser_gone(exc: BaseException) -> bool:
+    """True when `exc` means the browser itself is gone, not a busy page.
+
+    A transport failure: the page ends as a failed load (exit 6 with the
+    rows gathered so far, or exit 5 before any), never as a crash, a block
+    or an empty result.
+    """
+    return (type(exc).__name__ in _BROWSER_GONE_TYPES
+            or bool(_BROWSER_GONE_RE.search(str(exc))))
+
+
 
 class SitemapBlocked(RuntimeError):
     """The sitemap fetch was refused (403/429 or a challenge page)."""
