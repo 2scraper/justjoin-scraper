@@ -4864,6 +4864,7 @@ def check_a_browser_that_closes_mid_run_keeps_the_rows():
              True),
             ("Protocol Error (Runtime.callFunctionOn): Session closed. Most "
              "likely the page has been closed.", True),
+            ("Protocol error Runtime.callFunctionOn: Target closed.", True),
             ("Message: invalid session id", True),
             ("Page.content: Unable to retrieve content because the page is "
              "navigating and changing the content.", False),
