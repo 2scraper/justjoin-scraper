@@ -706,7 +706,7 @@ def _fetch_one_page(session, args, pool, page_num: int, url: str) -> PageOutcome
             state = page_flow.classify(html, http_status, d["current_url"](),
                                    args.mode, args.route)
 
-        state, body = _markup_view(session, url, state, body)
+        state, html = _markup_view(session, url, state, html)
 
         # The paid path is reached for any state page_flow.STATE_POLICY marks
         # solvable — on this site that is `blocked`; there is no separate
